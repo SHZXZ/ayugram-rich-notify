@@ -1,0 +1,22 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Real secrets & local outputs (NEVER commit)
+.env
+*.env
+!*.env.example
+telegram-notify.env
+out/
+*.log
+*.tmp
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
