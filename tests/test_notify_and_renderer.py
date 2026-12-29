@@ -172,6 +172,71 @@ class TestTgNotify(unittest.TestCase):
         self.assertEqual(methods_called, ["sendRichMessage", "sendPhoto", "sendRichMessage", "sendMessage"])
         self.assertEqual(mids, [101, 102])
 
+    def test_fused_bubble_does_not_drop_content_over_limit(self) -> None:
+        calls: list[tuple[str, bytes | None, str | None]] = []
+
+        def fake_req(token, method, proxies, data=None, content_type=None, timeout=30.0):
+            calls.append((method, data, content_type))
+            return {"ok": True, "result": {"message_id": len(calls)}}
+
+        filler = "x" * (notifier.MAX_RICH_LEN + 500)
+        content = "<p>" + filler + "</p>"
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "card.png"
+            Image.new("RGB", (32, 32), "#38BDF8").save(img_path, format="PNG")
+            with mock.patch.object(notifier, "telegram_request", side_effect=fake_req):
+                mids = notifier.send_rich_message(
+                    "dummy-token", "123456", content, "RICH_HTML", [], 30.0, embed_file=img_path
+                )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(mids, [1, 2])
+        self.assertEqual(calls[0][0], "sendRichMessage")
+        self.assertIn(b"tg://photo?id=card", calls[0][1] or b"")
+        self.assertEqual(calls[1][0], "sendRichMessage")
+        self.assertIsNotNone(calls[1][2])
+        self.assertTrue((calls[1][2] or "").startswith("application/json"))
+        # Both parts together must carry the full original content (no silent truncation).
+        import json as _json
+        import re as _re
+
+        match = _re.search(rb'"html":\s*("(?:[^"\\]|\\.)*")', calls[0][1] or b"")
+        self.assertIsNotNone(match)
+        first_html = _json.loads((match.group(1) if match else b'""').decode("utf-8"))
+        second_html = _json.loads((calls[1][1] or b"{}").decode("utf-8"))["rich_message"]["html"]
+        self.assertEqual((first_html + second_html).count("x"), filler.count("x"))
+        self.assertTrue(first_html.startswith('<img src="tg://photo?id=card"/>'))
+        self.assertFalse(second_html.startswith('<img'))
+
+    def test_photo_failure_still_delivers_text_via_plaintext_fallback(self) -> None:
+        methods_called: list[str] = []
+
+        def fake_req(token, method, proxies, data=None, content_type=None, timeout=30.0):
+            methods_called.append(method)
+            if method in ("sendRichMessage", "sendPhoto"):
+                raise RuntimeError("http_400:Bad Request: payload rejected")
+            if method == "sendMessage":
+                return {"ok": True, "result": {"message_id": 900}}
+            raise AssertionError(f"Unexpected method {method}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "card.png"
+            Image.new("RGB", (32, 32), "#F43F5E").save(img_path, format="PNG")
+            with mock.patch.object(notifier, "telegram_request", side_effect=fake_req):
+                mids = notifier.send_rich_message(
+                    "dummy-token", "123456", "<h3>Alert</h3><p>Disk 95%</p>", "RICH_HTML", [], 30.0, embed_file=img_path
+                )
+        self.assertEqual(mids, [900])
+        self.assertEqual(methods_called, ["sendRichMessage", "sendPhoto", "sendRichMessage", "sendMessage"])
+
+    def test_split_chunks_never_cuts_inside_an_html_tag(self) -> None:
+        row = "<tr><td>" + ("a" * 120) + "</td><td>ok</td></tr>"
+        table = "<table>" + (row * 30) + "</table>"
+        chunks = notifier.split_chunks(table, limit=400)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertEqual(chunk.count("<"), chunk.count(">"))
+            self.assertNotIn("<td", chunk[-4:])
+
     def test_http_429_retry_after_respected(self) -> None:
         class _Headers(dict):
             pass
