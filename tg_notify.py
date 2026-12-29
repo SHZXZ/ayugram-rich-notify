@@ -102,6 +102,43 @@ def proxy_candidates(env: dict[str, str], cli_proxy: str | None = None) -> list[
     return out
 
 
+def _find_safe_cut(text: str, limit: int) -> int:
+    """Return a cut index <= limit that never lands inside an HTML tag.
+
+    Prefers the last newline outside a tag in the second half of the window,
+    then the last complete tag boundary; falls back to a hard cut at `limit`
+    (plain text) or the legacy newline behaviour when a '<' is left unclosed.
+    """
+    if limit <= 0:
+        return 0
+    lower = limit // 2
+    in_tag = False
+    tag_start = 0
+    last_newline = -1
+    last_tag_end = -1
+    for i in range(min(len(text), limit)):
+        ch = text[i]
+        if ch == "<":
+            in_tag = True
+            tag_start = i
+        elif ch == ">" and in_tag:
+            in_tag = False
+            tag = text[tag_start:i + 1]
+            # Prefer boundaries after a closing or self-closing tag so chunks stay well-formed.
+            if (tag.startswith("</") or tag.endswith("/>")) and i + 1 >= lower:
+                last_tag_end = i + 1
+        elif ch == "\n" and not in_tag and i >= lower:
+            last_newline = i
+    if in_tag:
+        cut = text.rfind("\n", 0, limit)
+        return cut if cut >= lower else limit
+    if last_newline >= 0:
+        return last_newline
+    if last_tag_end >= 0:
+        return last_tag_end
+    return limit
+
+
 def split_chunks(text: str, limit: int = MAX_TEXT_LEN) -> list[str]:
     """Split text into chunks of at most `limit` characters, preferring newline boundaries."""
     text = text.strip()
@@ -110,8 +147,8 @@ def split_chunks(text: str, limit: int = MAX_TEXT_LEN) -> list[str]:
     chunks: list[str] = []
     remaining = text
     while len(remaining) > limit:
-        cut = remaining.rfind("\n", 0, limit)
-        if cut < limit // 2:
+        cut = _find_safe_cut(remaining, limit)
+        if cut <= 0:
             cut = limit
         chunks.append(remaining[:cut].rstrip())
         remaining = remaining[cut:].lstrip("\n")
@@ -274,69 +311,20 @@ def send_text_chunk(
         raise
 
 
-def send_rich_message(
+def _send_rich_chunks(
     token: str,
     chat_id: str,
     content: str,
     mode: str,
     proxies: list[str],
     timeout: float,
-    embed_file: Path | None = None,
 ) -> list[int]:
-    """Send Bot API 10.1+ sendRichMessage (HTML or Markdown) with optional single-bubble photo fusion."""
+    """Send Rich HTML/Markdown text chunks via sendRichMessage, degrading to plaintext on 400."""
     field_key = "markdown" if mode.upper() == "RICH_MARKDOWN" else "html"
     message_ids: list[int] = []
-
-    if embed_file is not None and embed_file.suffix.lower() in IMAGE_SUFFIXES:
-        media_id = "card"
-        rich_body = content
-        if field_key == "html" and "tg://photo?id=" not in rich_body:
-            rich_body = f'<img src="tg://photo?id={media_id}"/>\n{rich_body}'
-        elif field_key == "markdown" and "tg://photo?id=" not in rich_body:
-            rich_body = f"![](tg://photo?id={media_id})\n\n{rich_body}"
-        rich_obj = {
-            field_key: rich_body[:MAX_RICH_LEN],
-            "media": [
-                {
-                    "id": media_id,
-                    "media": {"type": "photo", "media": f"attach://{media_id}"},
-                }
-            ],
-        }
-        fields = {
-            "chat_id": chat_id,
-            "rich_message": json.dumps(rich_obj, ensure_ascii=False),
-        }
-        body, ctype = encode_multipart(fields, media_id, embed_file)
-        try:
-            payload = telegram_request(
-                token,
-                "sendRichMessage",
-                proxies,
-                data=body,
-                content_type=ctype,
-                timeout=max(timeout, 45.0),
-            )
-            mid = payload.get("result", {}).get("message_id")
-            if isinstance(mid, int):
-                message_ids.append(mid)
-            return message_ids
-        except RuntimeError:
-            # Tier 2 fallback: separate sendPhoto, then continue to rich text (with Tier 3 plaintext guard)
-            p_body, p_ctype = encode_multipart({"chat_id": chat_id}, "photo", embed_file)
-            p_resp = telegram_request(
-                token,
-                "sendPhoto",
-                proxies,
-                data=p_body,
-                content_type=p_ctype,
-                timeout=max(timeout, 45.0),
-            )
-            pmid = p_resp.get("result", {}).get("message_id")
-            if isinstance(pmid, int):
-                message_ids.append(pmid)
-
     for chunk in split_chunks(content, limit=MAX_RICH_LEN):
+        if not chunk:
+            continue
         req_body = json.dumps(
             {
                 "chat_id": chat_id,
@@ -361,12 +349,97 @@ def send_rich_message(
             if "http_400" in str(exc).lower() or "telegram_rejected" in str(exc).lower():
                 fallback_text = strip_html_fallback(chunk) if field_key == "html" else chunk
                 for sub in split_chunks(fallback_text, limit=MAX_TEXT_LEN):
+                    if not sub:
+                        continue
                     p2 = send_text_chunk(token, chat_id, sub, proxies, None, True, timeout)
                     m2 = p2.get("result", {}).get("message_id")
                     if isinstance(m2, int):
                         message_ids.append(m2)
             else:
                 raise
+    return message_ids
+
+
+def send_rich_message(
+    token: str,
+    chat_id: str,
+    content: str,
+    mode: str,
+    proxies: list[str],
+    timeout: float,
+    embed_file: Path | None = None,
+) -> list[int]:
+    """Send Bot API 10.1+ sendRichMessage (HTML or Markdown) with optional single-bubble photo fusion."""
+    field_key = "markdown" if mode.upper() == "RICH_MARKDOWN" else "html"
+    message_ids: list[int] = []
+
+    if embed_file is not None and embed_file.suffix.lower() in IMAGE_SUFFIXES:
+        media_id = "card"
+        prefix = ""
+        if field_key == "html" and "tg://photo?id=" not in content:
+            prefix = f'<img src="tg://photo?id={media_id}"/>\n'
+        elif field_key == "markdown" and "tg://photo?id=" not in content:
+            prefix = f"![](tg://photo?id={media_id})\n\n"
+        first_part = content
+        rest = ""
+        if len(prefix) + len(content) > MAX_RICH_LEN:
+            cut = _find_safe_cut(content, MAX_RICH_LEN - len(prefix))
+            if cut <= 0:
+                cut = max(0, MAX_RICH_LEN - len(prefix))
+            first_part = content[:cut].rstrip()
+            rest = content[cut:].lstrip("\n")
+        rich_obj = {
+            field_key: prefix + first_part,
+            "media": [
+                {
+                    "id": media_id,
+                    "media": {"type": "photo", "media": f"attach://{media_id}"},
+                }
+            ],
+        }
+        fields = {
+            "chat_id": chat_id,
+            "rich_message": json.dumps(rich_obj, ensure_ascii=False),
+        }
+        body, ctype = encode_multipart(fields, media_id, embed_file)
+        try:
+            payload = telegram_request(
+                token,
+                "sendRichMessage",
+                proxies,
+                data=body,
+                content_type=ctype,
+                timeout=max(timeout, 45.0),
+            )
+            mid = payload.get("result", {}).get("message_id")
+            if isinstance(mid, int):
+                message_ids.append(mid)
+            if rest:
+                message_ids.extend(_send_rich_chunks(token, chat_id, rest, mode, proxies, timeout))
+            return message_ids
+        except RuntimeError:
+            # Tier 2 fallback: separate sendPhoto, then continue to rich text (with Tier 3 plaintext guard).
+            # An image failure must never block the text alert from being delivered.
+            try:
+                p_body, p_ctype = encode_multipart({"chat_id": chat_id}, "photo", embed_file)
+                p_resp = telegram_request(
+                    token,
+                    "sendPhoto",
+                    proxies,
+                    data=p_body,
+                    content_type=p_ctype,
+                    timeout=max(timeout, 45.0),
+                )
+                pmid = p_resp.get("result", {}).get("message_id")
+                if isinstance(pmid, int):
+                    message_ids.append(pmid)
+            except RuntimeError:
+                pass
+        # Tier 2/3 text delivery (always runs when the fused bubble failed)
+        message_ids.extend(_send_rich_chunks(token, chat_id, content, mode, proxies, timeout))
+        return message_ids
+
+    message_ids.extend(_send_rich_chunks(token, chat_id, content, mode, proxies, timeout))
     return message_ids
 
 
@@ -457,6 +530,8 @@ def _dispatch_notification(
     if not text.strip():
         raise ValueError("empty message")
     for chunk in split_chunks(text):
+        if not chunk:
+            continue
         payload = send_text_chunk(token, chat_id, chunk, proxies, parse_mode, disable_preview, timeout)
         mid = payload.get("result", {}).get("message_id")
         if isinstance(mid, int):
